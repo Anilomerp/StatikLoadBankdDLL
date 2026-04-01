@@ -303,3 +303,26 @@ public class StaticLoadBank
         }
     }
 }
+
+
+
+
+
+
+
+
+//////////// PROMT////////////
+Bir yazılım geliştirme ihtiyacı bulunmaktadır. Amaç, Statik Yük Bankası kademelerinin OTS (Otomatik Test Sistemi) üzerinde çalışan TestStand tarafından kontrol edilebilmesini sağlamaktır.
+Mevcut sistemde statik yük bankası kademeleri RS485 üzerinden Moxa NPort cihazına bağlıdır ve bu yapı üzerinden MCU kartları ile haberleşme sağlanmaktadır. Halihazırda bu sistem yerel bir GUI yazılımı ile sorunsuz şekilde kontrol edilmektedir ve kullanılan haberleşme protokolü hazır ve stabildir.
+Geliştirilecek yazılımın karmaşık bir mimariye sahip olması istenmemektedir. Yazılım, OTS PC üzerinde çalışacak basit bir bridge yapısında olmalıdır. Herhangi bir protokol dönüşümüne ihtiyaç yoktur. Yazılım doğrudan TCP üzerinden Moxa cihazına bağlanmalı ve mevcut mesaj paket yapısını kullanarak komut gönderip cevap almalıdır.
+Geliştirme C# dilinde yapılmalıdır. Yazılımın bir DLL yapısında olması ve TestStand tarafından kullanılabilir olması beklenmektedir. DLL içerisine verilen IP bilgisine göre ilgili Moxa cihazına TCP bağlantısı kurulmalıdır.
+Yazılım aşağıdaki temel fonksiyonları desteklemelidir:
+* Belirli kademe ve adres bilgisine göre röle açma ve kapama
+* Röle durumlarının sorgulanması
+* NTC (sıcaklık) değerlerinin okunması
+* Fan hızının ayarlanması ve sorgulanması
+Tüm bu işlemler mevcut sistemde kullanılan mesaj paket yapısına uygun şekilde gerçekleştirilmelidir. Yeni bir protokol tasarlanmayacak, mevcut çalışan yapı birebir kullanılacaktır.
+Yazılımın mümkün olduğunca sade, anlaşılır ve stabil olması beklenmektedir. Amaç, yalnızca TestStand ile statik yük bankası arasına basit ve güvenilir bir haberleşme katmanı eklemektir. Kod yazımında gereksiz soyutlamalardan ve karmaşık yapılardan kaçınılmalıdır.
+Kod yazmanı istiyorum. C# dilinde, TCP üzerinden Moxa cihazına bağlanan, komut gönderip cevap alabilen ve yukarıda belirtilen fonksiyonları sağlayan bir DLL mimarisi oluştur.
+
+/////////////////////////////////
