@@ -1,0 +1,305 @@
+using System;
+using System.Net.Sockets;
+using System.Threading;
+
+public class StaticLoadBank
+{
+    // ── Protokol sabitleri ─────────────────────────────────────────────────
+    private const byte STX = 0xAA;
+    private const byte ETX = 0x55;
+
+    // ── TCP bağlantı ───────────────────────────────────────────────────────
+    private TcpClient _client;
+    private NetworkStream _stream;
+
+    // ── Enum tanımları ─────────────────────────────────────────────────────
+    public enum Drawer : byte
+    {
+        FIRST = 1,
+        SECOND = 2,
+        THIRD = 3,
+        FOURTH = 4,
+        FIFTH = 5
+    }
+
+    public enum ONOFF : byte
+    {
+        ON = 1,
+        OFF = 2
+    }
+
+    public enum Commands : byte
+    {
+        RELAY_ON = 0x01,
+        RELAY_OFF = 0x02,
+        RELAY_QRY = 0x03,
+        READ_NTC = 0x30,
+        SET_FAN = 0x20
+    }
+
+    public enum FanSpeed : byte
+    {
+        PCT0 = 0,
+        PCT25 = 1,
+        PCT50 = 2,
+        PCT75 = 3,
+        PCT100 = 4,
+        AUTO = 5
+    }
+
+    // ── Paket yapısı ───────────────────────────────────────────────────────
+    public struct CommandPacket
+    {
+        public byte Header;     // 0xAA
+        public byte Addr;       // Drawer adresi
+        public byte Cmd;        // Komut kodu
+        public byte Len;        // Data uzunluğu
+        public byte[] Data;     // Komut verisi
+        public byte Crc;        // CRC-8 ATM
+        public byte Footer;     // 0x55
+
+        public byte[] ToBytes()
+        {
+            byte[] frame = new byte[6 + (Data?.Length ?? 0)];
+            frame[0] = Header;
+            frame[1] = Addr;
+            frame[2] = Cmd;
+            frame[3] = Len;
+            if (Data != null)
+                Array.Copy(Data, 0, frame, 4, Data.Length);
+            frame[frame.Length - 2] = Crc;
+            frame[frame.Length - 1] = Footer;
+            return frame;
+        }
+    }
+
+    // ── Bağlantı ───────────────────────────────────────────────────────────
+    public bool Initialize(string ip, int port)
+    {
+        try
+        {
+            _client = new TcpClient();
+            _client.Connect(ip, port);
+            _client.ReceiveTimeout = 500;
+            _client.SendTimeout = 500;
+            _stream = _client.GetStream();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void Disconnect()
+    {
+        try { _stream?.Close(); } catch { }
+        try { _client?.Close(); } catch { }
+    }
+
+    // ── Röle kontrolü ──────────────────────────────────────────────────────
+    public ONOFF SetRelay(Drawer drawer, int relayId, ONOFF operation)
+    {
+        Commands cmd = (operation == ONOFF.ON) ? Commands.RELAY_ON : Commands.RELAY_OFF;
+        CommandPacket packet = BuildPacket((byte)drawer, (byte)cmd,
+                                           new byte[] { (byte)cmd, (byte)relayId });
+
+        byte[] response = Query(packet);
+        if (response == null) return (operation == ONOFF.ON) ? ONOFF.OFF : ONOFF.ON;
+
+        // Hata kontrolü: sub=0xEE ise MCU hata bildirdi
+        if (response[4] == 0xEE) return (operation == ONOFF.ON) ? ONOFF.OFF : ONOFF.ON;
+
+        return operation;
+    }
+
+    public ONOFF GetRelay(Drawer drawer, int relayId)
+    {
+        CommandPacket packet = BuildPacket((byte)drawer, 0x10,
+                                           new byte[] { (byte)Commands.RELAY_QRY, (byte)relayId });
+
+        byte[] response = Query(packet);
+        if (response == null) return ONOFF.OFF;
+
+        // Yanıt: [..., sub=0x03, state=0/1, ...]
+        // state: 1 = açık, 0 = kapalı
+        return (response[5] == 1) ? ONOFF.ON : ONOFF.OFF;
+    }
+
+    public void AllRelaysOff(Drawer drawer)
+    {
+        CommandPacket packet = BuildPacket((byte)drawer, 0x10,
+                                           new byte[] { (byte)Commands.RELAY_OFF, 0x00 });
+        Send(packet);
+    }
+
+    // ── Sıcaklık okuma ─────────────────────────────────────────────────────
+    public int ReadNTC(Drawer drawer, int sensorIndex)
+    {
+        CommandPacket packet = BuildPacket((byte)drawer, (byte)Commands.READ_NTC,
+                                           new byte[] { 0x03, (byte)sensorIndex });
+
+        byte[] response = Query(packet);
+        if (response == null) return -1;
+
+        // Yanıt: [..., sensorIdx, temp(°C), ...]
+        return (sbyte)response[5];
+    }
+
+    public int[] ReadAllNTC(Drawer drawer)
+    {
+        int[] temps = new int[20];
+        CommandPacket packet = BuildPacket((byte)drawer, (byte)Commands.READ_NTC,
+                                           new byte[] { 0x00 });
+
+        Send(packet);
+
+        // MCU her sensör için ayrı paket gönderir (20 paket)
+        for (int i = 0; i < 20; i++)
+        {
+            byte[] response = Receive();
+            if (response == null || response[3] < 2) continue;
+            int idx = response[4];
+            if (idx >= 0 && idx < 20)
+                temps[idx] = (sbyte)response[5];
+        }
+
+        return temps;
+    }
+
+    // ── Fan kontrolü ───────────────────────────────────────────────────────
+    public bool SetFan(Drawer drawer, FanSpeed speed)
+    {
+        CommandPacket packet = BuildPacket((byte)drawer, (byte)Commands.SET_FAN,
+                                           new byte[] { (byte)speed });
+
+        byte[] response = Query(packet);
+        if (response == null) return false;
+
+        // Yanıt: 0xF1 = manuel OK, 0xF2 = auto OK
+        return (response[5] == 0xF1 || response[5] == 0xF2);
+    }
+
+    // ── Paket oluşturma ────────────────────────────────────────────────────
+    private CommandPacket BuildPacket(byte addr, byte cmd, byte[] data)
+    {
+        byte[] body = new byte[3 + (data?.Length ?? 0)];
+        body[0] = addr;
+        body[1] = cmd;
+        body[2] = (byte)(data?.Length ?? 0);
+        if (data != null)
+            Array.Copy(data, 0, body, 3, data.Length);
+
+        return new CommandPacket
+        {
+            Header = STX,
+            Addr = addr,
+            Cmd = cmd,
+            Len = (byte)(data?.Length ?? 0),
+            Data = data,
+            Crc = CRCCalculator.Calculate(body),
+            Footer = ETX
+        };
+    }
+
+    // ── TCP gönderim / alım ────────────────────────────────────────────────
+    private void Send(CommandPacket packet)
+    {
+        byte[] frame = packet.ToBytes();
+        _stream.Write(frame, 0, frame.Length);
+    }
+
+    private byte[] Query(CommandPacket packet)
+    {
+        try
+        {
+            FlushRx();
+            Send(packet);
+            return Receive();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private byte[] Receive()
+    {
+        try
+        {
+            var buf = new System.Collections.Generic.List<byte>();
+            byte[] single = new byte[1];
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(500);
+
+            // STX bekle
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!_stream.DataAvailable) { Thread.Sleep(5); continue; }
+                if (_stream.Read(single, 0, 1) <= 0) continue;
+                if (single[0] == STX) { buf.Add(STX); break; }
+            }
+            if (buf.Count == 0) return null;
+
+            // ADDR + CMD + LEN
+            if (!ReadBytes(buf, 3, deadline)) return null;
+            int dataLen = buf[3];
+
+            // DATA + CRC + ETX
+            if (!ReadBytes(buf, dataLen + 2, deadline)) return null;
+
+            byte[] frame = buf.ToArray();
+            if (frame[frame.Length - 1] != ETX) return null;
+
+            // CRC doğrula
+            byte[] body = new byte[frame.Length - 3];
+            Array.Copy(frame, 1, body, 0, body.Length);
+            if (CRCCalculator.Calculate(body) != frame[frame.Length - 2]) return null;
+
+            return frame;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool ReadBytes(System.Collections.Generic.List<byte> buf, int count, DateTime deadline)
+    {
+        byte[] tmp = new byte[count];
+        int read = 0;
+        while (read < count && DateTime.UtcNow < deadline)
+        {
+            if (!_stream.DataAvailable) { Thread.Sleep(5); continue; }
+            read += _stream.Read(tmp, read, count - read);
+        }
+        if (read < count) return false;
+        for (int i = 0; i < read; i++) buf.Add(tmp[i]);
+        return true;
+    }
+
+    private void FlushRx()
+    {
+        Thread.Sleep(10);
+        byte[] trash = new byte[256];
+        while (_stream.DataAvailable)
+            _stream.Read(trash, 0, trash.Length);
+    }
+
+    // ── CRC-8 ATM ─────────────────────────────────────────────────────────
+    public static class CRCCalculator
+    {
+        public static byte Calculate(byte[] data)
+        {
+            byte crc = 0x00;
+            foreach (byte b in data)
+            {
+                crc ^= b;
+                for (int i = 0; i < 8; i++)
+                    crc = (crc & 0x80) != 0
+                        ? (byte)(((crc << 1) & 0xFF) ^ 0x07)
+                        : (byte)((crc << 1) & 0xFF);
+            }
+            return crc;
+        }
+    }
+}
